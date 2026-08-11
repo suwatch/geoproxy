@@ -26,9 +26,6 @@ namespace geoproxy.Controllers
             public DateTime ExpiredUtc { get; set; }
         }
 
-        private static string _msiToken;
-        private static DateTime _msiTokenExpiredUtc;
-
         [HttpGet, HttpPost, HttpPut, HttpHead, HttpPatch, HttpOptions, HttpDelete]
         public async Task<HttpResponseMessage> Invoke(HttpRequestMessage requestMessage)
         {
@@ -93,40 +90,14 @@ namespace geoproxy.Controllers
                 }
             }
 
-            HttpClient client;
-            var useBasicAuth = query["basicauth"];
-            if (!String.IsNullOrEmpty(useBasicAuth))
-            {
-                query.Remove("basicauth");
-                client = new HttpClient();
-                var byteArray = Encoding.ASCII.GetBytes(Environment.GetEnvironmentVariable("PRIVATE_STAMP_BASICAUTH"));
-                client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(byteArray));
-            }
-            else
-            {
-                // user certificate
-                var handler = new WebRequestHandler();
-                var stampCert = requestMessage.Headers.GetHeader("x-geoproxy-stampcert");
-                var stampsub = requestMessage.Headers.GetHeader("x-geoproxy-stampsub");
-                if (Guid.TryParse(stampsub, out _)) 
-                {
-                    requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await GetGeoProxyMSIToken(stampsub));
-                    requestMessage.Headers.Remove("x-geoproxy-stampsub");
-                }
-                else if (!String.IsNullOrEmpty(stampCert))
-                {
-                    handler.ClientCertificates.Add(Utils.GetClientCertificate(baseUri, stampCert));
-                    requestMessage.Headers.Remove("x-geoproxy-stampcert");
-                }
-                else
-                {
-                    stampCert = query["certauth"];
-                    handler.ClientCertificates.Add(Utils.GetClientCertificate(baseUri, stampCert));
-                }
+            // user certificate
+            var handler = new WebRequestHandler { AllowAutoRedirect = false };
+            requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await GetGeoProxyMSIToken(new Uri(baseUri)).ConfigureAwait(false));
+            requestMessage.Headers.Remove("x-geoproxy-stampsub");
+            requestMessage.Headers.Remove("x-geoproxy-stampcert");
+            query.Remove("certauth");
 
-                query.Remove("certauth");
-                client = new HttpClient(handler);
-            }
+            var client = new HttpClient(handler);
 
             requestMessage.RequestUri = new Uri(new Uri(baseUri), uri.AbsolutePath + '?' + query);
             requestMessage.Headers.Host = null;
@@ -189,18 +160,18 @@ namespace geoproxy.Controllers
             }
         }
 
-        private static async Task<string> GetGeoProxyMSIToken(string subscription)
+        private static async Task<string> GetGeoProxyMSIToken(Uri serviceUrl)
         {
-            if (_msiTokens.TryGetValue(subscription, out var cached) && cached.ExpiredUtc > DateTime.UtcNow)
+            if (_msiTokens.TryGetValue(serviceUrl.Host, out var cached) && cached.ExpiredUtc > DateTime.UtcNow)
             {
                 return cached.Token;
-
             }
-            
+
             // curl "%MSI_ENDPOINT%?api-version=2017-09-01&resource=https://management.core.windows.net/&clientid=d4602a24-4b93-41c1-a15d-c2230ec88cd9" -v -H "Secret: %MSI_SECRET%"
+            var stameName = await ResolveStampNameFromServiceUrlAsync(serviceUrl).ConfigureAwait(false);
             using (var client = new HttpClient())
             {
-                var request = new HttpRequestMessage(HttpMethod.Get, $"{Environment.GetEnvironmentVariable("MSI_ENDPOINT")}?api-version=2017-09-01&resource=api://72f988bf-86f1-41af-91ab-2d7cd011db47/{subscription}&clientid=d4602a24-4b93-41c1-a15d-c2230ec88cd9");
+                var request = new HttpRequestMessage(HttpMethod.Get, $"{Environment.GetEnvironmentVariable("MSI_ENDPOINT")}?api-version=2017-09-01&resource=https://{stameName}.appservice.azure.com&clientid=d4602a24-4b93-41c1-a15d-c2230ec88cd9");
                 request.Headers.TryAddWithoutValidation("Secret", Environment.GetEnvironmentVariable("MSI_SECRET"));
                 using (var response = await client.SendAsync(request))
                 {
@@ -208,7 +179,7 @@ namespace geoproxy.Controllers
                     var json = await response.Content.ReadAsStringAsync();
                     var tokenObj = JObject.Parse(json);
                     var token = tokenObj["access_token"].ToString();
-                    _msiTokens[subscription] = new MsiToken { Token = token, ExpiredUtc = DateTime.UtcNow.AddHours(1) };
+                    _msiTokens[serviceUrl.Host] = new MsiToken { Token = token, ExpiredUtc = DateTime.UtcNow.AddHours(1) };
 
                     foreach (var pair in _msiTokens.Where(kvp => kvp.Value.ExpiredUtc < DateTime.UtcNow).ToArray())
                     {
@@ -219,6 +190,33 @@ namespace geoproxy.Controllers
                 }
             }
         }
+
+        public static async Task<string> ResolveStampNameFromServiceUrlAsync(Uri serviceUrl)
+        {
+            try
+            {
+                var entry = await Dns.GetHostEntryAsync(serviceUrl.Host).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(entry?.HostName))
+                {
+                    throw new InvalidOperationException($"{nameof(ResolveStampNameFromServiceUrlAsync)}: Dns.GetHostEntryAsync('{serviceUrl.Host}') returns null or empty HostName.");
+                }
+
+                var parts = entry.HostName.Split('.');
+                if (parts.Length < 5)
+                {
+                    throw new InvalidOperationException($"{nameof(ResolveStampNameFromServiceUrlAsync)}: Dns.GetHostEntryAsync('{serviceUrl.Host}') returns invalid HostName '{entry.HostName}'.");
+                }
+
+                var stampName = parts[0];
+                return stampName;
+            }
+            catch (Exception ex)
+            {
+                Utils.WriteLine(ex);
+                throw;
+            }
+        }
+
 
         private static string GetStampBaseUri(string stamp)
         {
