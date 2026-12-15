@@ -100,6 +100,11 @@ namespace geoproxy.Controllers
             var client = new HttpClient(handler);
 
             requestMessage.RequestUri = new Uri(new Uri(baseUri), uri.AbsolutePath + '?' + query);
+            if (!requestMessage.RequestUri.Host.EndsWith(".antares-test.windows-int.net", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Invalid stamp host '{requestMessage.RequestUri.Host}'.  Only *.antares-test.windows-int.net is allowed.");
+            }
+
             requestMessage.Headers.Host = null;
 
             var strb = new StringBuilder();
